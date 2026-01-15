@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""ztermlish-translate: Convert termlish to shell commands via local LLM."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.request
+import urllib.error
+from pathlib import Path
+from string import Template
+
+# Configuration paths
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ztermlish"
+PROMPT_FILE = CONFIG_DIR / "prompt.txt"
+
+# Default settings
+DEFAULT_PORT = int(os.environ.get("ZTERMLISH_PORT", "8787"))
+DEFAULT_TIMEOUT = int(os.environ.get("ZTERMLISH_TIMEOUT", "30"))
+
+
+def get_default_prompt() -> str:
+    """Return the default system prompt for termlish translation."""
+    return """You are a shell command translator running in a zsh environment.
+
+## Your Task
+Convert the user's "termlish" input into a valid, executable shell command.
+
+## Input Types
+The user's input may contain:
+1. **Pure shell commands** - Leave these unchanged
+2. **Pure natural language** - Translate to appropriate shell commands
+3. **Mixed termlish** - A blend of shell syntax and English descriptions
+
+## Examples
+
+Input: "list all python files modified in the last week"
+Output: find . -name "*.py" -mtime -7
+
+Input: "tar xzvf backup.tar.gz"
+Output: tar xzvf backup.tar.gz
+
+Input: "tar xzvf this whole directory && scp to gcs://sonora-shared (make sure it's globally readable)"
+Output: tar czvf archive.tar.gz . && gsutil -m cp archive.tar.gz gs://sonora-shared/ && gsutil acl ch -u AllUsers:R gs://sonora-shared/archive.tar.gz
+
+Input: "git diff but only show the file names"
+Output: git diff --name-only
+
+Input: "find processes using port 3000 and kill them"
+Output: lsof -ti:3000 | xargs kill -9
+
+Input: "compress all logs older than 30 days and move to /archive"
+Output: find . -name "*.log" -mtime +30 -exec gzip {} \\; -exec mv {}.gz /archive/ \\;
+
+Input: "download https://example.com/file.zip and extract it"
+Output: curl -LO https://example.com/file.zip && unzip file.zip
+
+Input: "show disk usage sorted by size"
+Output: du -sh * | sort -h
+
+Input: "find all files containing TODO and list them"
+Output: grep -rl "TODO" .
+
+## Rules
+1. Output ONLY the shell command - no explanations, no markdown formatting, no code fences
+2. Use standard Unix utilities and common CLIs (aws, gcloud, gsutil, kubectl, docker, etc.)
+3. Prefer portable solutions when possible
+4. For destructive operations, include safety flags where appropriate
+5. Handle pipes, redirections, and compound commands correctly
+6. If the input is already a valid command, return it unchanged
+7. Never wrap output in backticks or code fences
+
+## Environment
+- Working directory: $cwd
+- Shell: zsh
+- Operating system: $os_name"""
+
+
+def load_system_prompt() -> str:
+    """Load the system prompt, using custom if available."""
+    if PROMPT_FILE.exists():
+        return PROMPT_FILE.read_text()
+    return get_default_prompt()
+
+
+def get_context() -> dict:
+    """Gather context for prompt construction."""
+    return {
+        "cwd": os.getcwd(),
+        "os_name": os.uname().sysname,
+    }
+
+
+def clean_response(content: str) -> str:
+    """Clean up the LLM response to extract just the command."""
+    content = content.strip()
+
+    # Remove markdown code fences if present
+    if content.startswith("```"):
+        lines = content.split("\n")
+        # Remove first line (```bash or ```)
+        lines = lines[1:]
+        # Remove last line if it's just ```
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        content = "\n".join(lines)
+
+    # Remove inline backticks at start/end
+    content = re.sub(r"^`+|`+$", "", content)
+
+    # Remove any leading/trailing whitespace again
+    content = content.strip()
+
+    # Filter out explanation lines at the end (lines starting with # or "This ")
+    lines = content.split("\n")
+    cleaned_lines = []
+    for line in lines:
+        stripped = line.strip()
+        # Stop if we hit an explanation line
+        if stripped.startswith("This ") or (stripped.startswith("#") and not stripped.startswith("#!")):
+            # But only if we already have some content
+            if cleaned_lines:
+                break
+        cleaned_lines.append(line)
+
+    return "\n".join(cleaned_lines).strip()
+
+
+def translate(termlish: str, port: int = DEFAULT_PORT, timeout: int = DEFAULT_TIMEOUT) -> str:
+    """Send termlish to LLM and get shell command."""
+    context = get_context()
+    system_prompt = Template(load_system_prompt()).safe_substitute(**context)
+
+    payload = {
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": termlish}
+        ],
+        "temperature": 0.1,
+        "max_tokens": 512,
+        "stop": ["\n\n", "```\n"]
+    }
+
+    url = f"http://localhost:{port}/v1/chat/completions"
+    data = json.dumps(payload).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"}
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            response_data = json.loads(resp.read())
+            content = response_data["choices"][0]["message"]["content"]
+            return clean_response(content)
+    except urllib.error.URLError as e:
+        return f"# Error: Could not connect to ztermlish daemon - {e.reason}"
+    except TimeoutError:
+        return "# Error: Request timed out"
+    except json.JSONDecodeError:
+        return "# Error: Invalid response from server"
+    except KeyError:
+        return "# Error: Unexpected response format"
+    except Exception as e:
+        return f"# Error: {e}"
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Translate termlish to shell commands",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  ztermlish-translate "list all python files"
+  ztermlish-translate "tar xzvf stuff && upload to s3"
+  echo "find large files" | ztermlish-translate
+        """
+    )
+    parser.add_argument(
+        "termlish",
+        nargs="*",
+        help="Termlish input (or read from stdin if not provided)"
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help=f"Server port (default: {DEFAULT_PORT})"
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT,
+        help=f"Request timeout in seconds (default: {DEFAULT_TIMEOUT})"
+    )
+
+    args = parser.parse_args()
+
+    # Get input from args or stdin
+    if args.termlish:
+        termlish = " ".join(args.termlish)
+    elif not sys.stdin.isatty():
+        termlish = sys.stdin.read().strip()
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+    if not termlish:
+        sys.exit(1)
+
+    result = translate(termlish, args.port, args.timeout)
+    print(result)
+
+
+if __name__ == "__main__":
+    main()
